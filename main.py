@@ -209,6 +209,8 @@ class StopRequested(Exception):
 
 LOG_DIR = os.path.join(writable_dir(), "logs")
 DEBUG_SHOT_DIR = os.path.join(LOG_DIR, "screenshots")
+# 操作紀錄: 只記重要動作(販售、升級、購買...), 每次啟動都接著寫, 重開小工具也看得到
+HISTORY_PATH = os.path.join(LOG_DIR, "history.log")
 
 # 預期的模擬器解析度, 圖片模板和點擊位移都是以這個解析度做的
 EXPECTED_SIZE = (1920, 1080)
@@ -246,9 +248,25 @@ def setup_logger() -> logging.Logger:
 log = setup_logger()
 
 
-class worker(QtCore.QThread):
-    # 這次要花掉的天空石數量, 每 3 個更新一次商店
-    stoneBudget = 0
+def append_history(line: str):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(HISTORY_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError as e:
+        log.warning(f"寫入操作紀錄失敗: {e}")
+
+
+def read_history(max_lines: int = 500) -> list:
+    try:
+        with open(HISTORY_PATH, encoding="utf-8") as f:
+            return [line.rstrip("\n") for line in f.readlines()[-max_lines:]]
+    except OSError:
+        return []
+
+
+class BaseWorker(QtCore.QThread):
+    """各功能共用: 連線、截圖、比對、點擊、等待、停止處理"""
 
     # 每個步驟的重試上限, 避免像以前一樣無限循環
     MAX_ATTEMPTS = 5
@@ -261,23 +279,52 @@ class worker(QtCore.QThread):
     isError = QtCore.pyqtSignal()
 
     emitLog = QtCore.pyqtSignal(str)
-    # (已用天空石, 預算, 聖約數量, 神秘數量)
-    emitStats = QtCore.pyqtSignal(int, int, int, int)
+    # 寫進操作紀錄的一行 (含日期時間與功能名稱)
+    emitHistory = QtCore.pyqtSignal(str)
+
+    # 操作紀錄裡顯示的功能名稱
+    HISTORY_NAME = ""
 
     def __init__(self):
         super().__init__()
         self.device = None
         self.templates = {}
 
-    def setVariable(self, stoneBudget: int):
-        self.stoneBudget = stoneBudget
-
     # ---------- 共用工具 ----------
+
+    def connect_device(self):
+        self.info(f"正在連接模擬器 {adb_addr} ......")
+        log.info(f"使用的 adb: {os.getenv('ADBUTILS_ADB_PATH') or '(adbutils 預設)'}")
+        adb.connect(adb_addr, timeout=10)
+        self.device = adb.device(serial=adb_addr)
+        self.debug(f"裝置狀態: {self.device.get_state()}")
+        self.info("adb連接成功")
+
+    def check_resolution(self):
+        first = self.screenshot()
+        size = (first.shape[1], first.shape[0])
+        self.info(f"模擬器畫面解析度: {size[0]}x{size[1]}")
+        if size != EXPECTED_SIZE:
+            self.warn(f"解析度不是 {EXPECTED_SIZE[0]}x{EXPECTED_SIZE[1]}, 按鈕可能會比對不到")
+
+    def report_error(self, e: Exception):
+        log.exception("執行時發生錯誤")
+        self.record(f"錯誤: {type(e).__name__}: {e}")
+        if "adb" in type(e).__module__ or isinstance(e, (ConnectionError, OSError)):
+            self.emitLog.emit(f"請確認模擬器已開啟 ADB, 且 config.json 的 adb_addr ({adb_addr}) 正確")
+        self.isError.emit()
 
     def info(self, msg: str):
         """重要步驟: 終端機 + 日誌檔 + 小工具畫面"""
         log.info(msg)
-        self.emitLog.emit(msg)
+        self.emitLog.emit(time.strftime("%H:%M:%S ") + msg)
+
+    def record(self, msg: str):
+        """重要動作: 除了 info 之外, 也寫進操作紀錄"""
+        self.info(msg)
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{self.HISTORY_NAME}] {msg}"
+        append_history(line)
+        self.emitHistory.emit(line)
 
     def debug(self, msg: str):
         """細節(每次比對的信心值等): 只到終端機 + 日誌檔, 避免洗掉小工具畫面"""
@@ -285,7 +332,7 @@ class worker(QtCore.QThread):
 
     def warn(self, msg: str):
         log.warning(msg)
-        self.emitLog.emit(f"⚠ {msg}")
+        self.emitLog.emit(time.strftime("%H:%M:%S ") + f"⚠ {msg}")
 
     def wait_seconds(self, seconds: float):
         """取代 QThread.sleep: 每 100ms 檢查一次是否按了停止。
@@ -362,6 +409,22 @@ class worker(QtCore.QThread):
             if time.time() >= deadline:
                 return False, image
 
+
+
+class worker(BaseWorker):
+    """秘密商店: 刷新商店並購買聖約/神秘書籤"""
+
+    HISTORY_NAME = "秘密商店"
+
+    # 這次要花掉的天空石數量, 每 3 個更新一次商店
+    stoneBudget = 0
+
+    # (已用天空石, 預算, 聖約數量, 神秘數量)
+    emitStats = QtCore.pyqtSignal(int, int, int, int)
+
+    def setVariable(self, stoneBudget: int):
+        self.stoneBudget = stoneBudget
+
     # ---------- 動作 ----------
 
     def buy_item(self, row_pos, label: str) -> bool:
@@ -386,7 +449,7 @@ class worker(QtCore.QThread):
             self.tap(*buy_pos, f"購買按鈕 (第{attempt}次)")
             gone, image = self.wait_until_gone("buyButton", rgb=True)
             if gone:
-                self.info(f"{label} 購買完成")
+                self.record(f"購買{label}")
                 return True
             self.warn("購買按鈕還在, 重試")
         self.warn(f"{label}: 點了 {self.MAX_ATTEMPTS} 次購買按鈕仍未關閉視窗")
@@ -456,13 +519,7 @@ class worker(QtCore.QThread):
 
         try:
             self.info("===== 初始化 =====")
-            self.info(f"正在連接模擬器 {adb_addr} ......")
-            log.info(f"使用的 adb: {os.getenv('ADBUTILS_ADB_PATH') or '(adbutils 預設)'}")
-
-            adb.connect(adb_addr, timeout=10)
-            self.device = adb.device(serial=adb_addr)
-            self.debug(f"裝置狀態: {self.device.get_state()}")
-            self.info("adb連接成功")
+            self.connect_device()
 
             self.templates = {
                 "covenant": load_template("img", "covenantLocation.png"),
@@ -473,13 +530,9 @@ class worker(QtCore.QThread):
             }
             self.debug(f"模板已載入, 語系={e7_language}")
 
-            first = self.screenshot()
-            size = (first.shape[1], first.shape[0])
-            self.info(f"模擬器畫面解析度: {size[0]}x{size[1]}")
-            if size != EXPECTED_SIZE:
-                self.warn(f"解析度不是 {EXPECTED_SIZE[0]}x{EXPECTED_SIZE[1]}, 按鈕可能會比對不到")
+            self.check_resolution()
 
-            self.info(f"初始化完成, 將使用 {totalRefresh * 3} 個天空石更新 {totalRefresh} 次")
+            self.record(f"開始, 將使用 {totalRefresh * 3} 個天空石更新 {totalRefresh} 次")
             self.publish_stats()
 
             # 目前這間商店也要檢查, 所以總共看 totalRefresh + 1 間
@@ -506,18 +559,331 @@ class worker(QtCore.QThread):
             self.info(f"金幣: {self.counts['covenant'] * COVENANT_PRICE + self.counts['mystic'] * MYSTIC_PRICE:,}元")
             self.info(f"聖約書籤: {self.counts['covenant']}次")
             self.info(f"神秘書籤: {self.counts['mystic']}次")
+            self.record(f"完成, 更新 {self.refreshTime} 次, 聖約 {self.counts['covenant']}, 神秘 {self.counts['mystic']}")
 
             self.isFinish.emit()
 
         except StopRequested:
-            log.info(f"使用者按下停止 (已更新 {self.refreshTime} 次, 聖約 {self.counts['covenant']}, 神秘 {self.counts['mystic']})")
+            self.record(f"手動停止, 更新 {self.refreshTime} 次, 聖約 {self.counts['covenant']}, 神秘 {self.counts['mystic']}")
 
         except Exception as e:
-            log.exception("執行時發生錯誤")
-            self.emitLog.emit(f"錯誤: {type(e).__name__}: {e}")
-            if "adb" in type(e).__module__ or isinstance(e, (ConnectionError, OSError)):
-                self.emitLog.emit(f"請確認模擬器已開啟 ADB, 且 config.json 的 adb_addr ({adb_addr}) 正確")
-            self.isError.emit()
+            self.report_error(e)
+
+
+class AtinaWorker(BaseWorker):
+    """養成阿蒂娜: 保管箱「已滿」時一鍵販售, 接著把有紅箭頭的項目由左到右升級到沒錢"""
+
+    HISTORY_NAME = "養成阿蒂娜"
+
+    # 每隔幾秒檢查一次保管箱是否已滿
+    interval = 5
+
+    # 以 1920x1080 為準的固定位置
+    STORAGE_POS = (1340, 945)        # 右下角保管箱 (46/46 那一列)
+    OUTSIDE_POS = (170, 540)         # 保管箱視窗外面, 點了會關閉
+    UPGRADE_OUTSIDE_POS = (400, 280)  # 升級面板上方的空白處, 點了會關閉
+    FEVER_POS = (1545, 940)          # 右下角 FEVER 火焰
+    MISSION_POS = (1675, 185)        # 右上角任務卡片
+    # 任務進度數字 (例如 10/10) 的範圍: 完成時數字會在金色和深色之間閃爍, 沒完成一直是深色
+    MISSION_NUMBER = ((1580, 1775), (222, 265))
+    # 主畫面「升級」按鈕右上的橘色箭頭: 有錢可以升級時才會出現
+    UPGRADE_BADGE = ((100, 180), (590, 680))
+    # 點了火焰 FEVER 沒反應時, 隔多久再試 (秒)
+    FEVER_COOLDOWN = 60
+    FEVER_TAPS = 3
+    # 兩個箭頭 x 相差小於這個值就當成同一項 (卡片間距約 337)
+    SAME_CARD_DX = 60
+    PRICE_BUTTON_Y = 942             # 升級面板裡價格按鈕的高度
+    # 升級面板中卡片所在範圍, 滑動和比對都限制在這裡
+    PANEL_X = (60, 1860)
+    ARROW_Y = (850, 1000)
+    CARD_TITLE_Y = (555, 600)
+    # 每輪最多點幾次升級, 避免收入一直進來時停不下來
+    MAX_UPGRADES = 200
+    # 連續幾輪出錯就停止
+    MAX_FAILED_ROUNDS = 5
+
+    # (販售次數, 升級次數, FEVER 次數, 領取任務次數)
+    emitStats = QtCore.pyqtSignal(int, int, int, int)
+
+    def setVariable(self, interval: int):
+        self.interval = interval
+
+    def publish_stats(self):
+        self.emitStats.emit(self.sellCount, self.upgradeCount, self.feverCount, self.missionCount)
+
+    @staticmethod
+    def count_color(image, region, lower, upper) -> int:
+        """區域內符合 HSV 顏色範圍的像素數"""
+        (x0, x1), (y0, y1) = region
+        hsv = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        return int(cv2.countNonZero(cv2.inRange(hsv, lower, upper)))
+
+    def has_upgrade_badge(self, image) -> bool:
+        pixels = self.count_color(image, self.UPGRADE_BADGE, (6, 110, 200), (16, 220, 255))
+        self.debug(f"升級按鈕箭頭像素={pixels}")
+        return pixels >= 150
+
+    def mission_done(self, image) -> bool:
+        pixels = self.count_color(image, self.MISSION_NUMBER, (15, 120, 150), (30, 255, 255))
+        self.debug(f"任務數字金色像素={pixels}")
+        return pixels >= 300
+
+    def try_mission(self, image) -> bool:
+        """任務進度滿了 (例如 10/10) 就點卡片領獎勵"""
+        if not self.mission_done(image):
+            return False
+        self.tap(*self.MISSION_POS, "任務卡片")
+        self.wait_seconds(1.5)
+        self.missionCount += 1
+        self.publish_stats()
+        self.record("領取任務獎勵")
+        return True
+
+    def find_arrows(self, image):
+        """找升級面板裡可以升級的橘紅色箭頭, 回傳由左到右的中心點。
+
+        箭頭會上下浮動又會發光, 模板比對信心值不穩, 改用顏色 + 大小判斷:
+        箭頭約 32x41 的橘色塊, 金色價格字(色相較黃)和買不起時的紅字(飽和度較高)都不會被選到。
+        """
+        y0, y1 = self.ARROW_Y
+        x0, x1 = self.PANEL_X
+        hsv = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (6, 110, 220), (14, 200, 255))
+        count, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        arrows = []
+        for i in range(1, count):
+            x, y, w, h, area = stats[i]
+            if 25 <= w <= 40 and 34 <= h <= 50 and area >= 600:
+                arrows.append((int(x0 + x + w // 2), int(y0 + y + h // 2)))
+        arrows.sort()
+        self.debug(f"找到 {len(arrows)} 個升級箭頭: {arrows}")
+        return arrows
+
+    def card_titles(self, image):
+        """卡片標題那一列, 用來判斷滑動後畫面有沒有變 (滑到底了沒)"""
+        y0, y1 = self.CARD_TITLE_Y
+        x0, x1 = self.PANEL_X
+        return cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype("int16")
+
+    def swipe_cards(self, to_right: bool):
+        """to_right=True: 看右邊的卡片 (手指往左滑)"""
+        start, end = (1400, 600) if to_right else (600, 1400)
+        self.device.swipe(start, 760, end, 760, 1.0)
+        self.wait_seconds(1)
+
+    def sell_all(self) -> bool:
+        """打開保管箱 -> 一鍵販售 -> 關閉保管箱"""
+        sell_pos = None
+        image = None
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            self.tap(*self.STORAGE_POS, f"保管箱 (第{attempt}次)")
+            sell_pos, image = self.wait_for("sellAll")
+            if sell_pos:
+                break
+            self.warn("點擊保管箱後沒有出現「一鍵販售」, 重試")
+        if not sell_pos:
+            self.save_debug_shot(image, "no-sell-all")
+            return False
+
+        self.tap(*sell_pos, "一鍵販售")
+        self.wait_seconds(1)
+        # 販售後如果保管箱還開著, 點外面關閉
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            image = self.screenshot()
+            if not self.find(image, "storageTitle"):
+                self.info("販售完成, 保管箱已關閉")
+                return True
+            self.tap(*self.OUTSIDE_POS, f"保管箱外面 (第{attempt}次)")
+            self.wait_seconds(1)
+        self.save_debug_shot(image, "storage-not-closed")
+        return False
+
+    def upgrade_all(self) -> bool:
+        """打開升級面板 -> 由左到右點有箭頭的項目, 直到沒有箭頭且滑到最右邊 -> 關閉面板"""
+        image = self.screenshot()
+        if not self.has_upgrade_badge(image):
+            # 升級按鈕沒有箭頭 = 錢不夠升任何一項, 不用打開面板滑一輪
+            self.info("升級按鈕沒有箭頭, 目前沒有可升級的項目")
+            return True
+        button_pos = self.find(image, "upgradeButton", 0.8)
+        if not button_pos:
+            self.warn("畫面上找不到「升級」按鈕")
+            self.save_debug_shot(image, "no-upgrade-button")
+            return False
+
+        title_pos = None
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            self.tap(*button_pos, f"升級 (第{attempt}次)")
+            title_pos, image = self.wait_for("upgradeTitle")
+            if title_pos:
+                break
+            self.warn("點擊升級後沒有出現升級面板, 重試")
+        if not title_pos:
+            self.save_debug_shot(image, "no-upgrade-panel")
+            return False
+
+        # 先滑回最左邊, 才能由左到右升級; 卡片標題沒變就代表已經在最左邊
+        for _ in range(4):
+            before = self.card_titles(image)
+            self.swipe_cards(to_right=False)
+            image = self.screenshot()
+            if abs(self.card_titles(image) - before).mean() < 3:
+                break
+
+        upgrades = 0
+        current_x = None  # 正在升級的那一項 (箭頭的 x)
+        done_xs = []      # 這一頁已經升到沒錢的項目, 換頁後清空
+        while upgrades < self.MAX_UPGRADES:
+            image = self.screenshot()
+            arrows = self.find_arrows(image)
+
+            if current_x is not None:
+                same = [a for a in arrows if abs(a[0] - current_x) < self.SAME_CARD_DX]
+                if not same:
+                    # 升級動畫時箭頭可能短暫消失, 再看一次才確定這一項升不動了
+                    self.wait_seconds(0.5)
+                    image = self.screenshot()
+                    arrows = self.find_arrows(image)
+                    same = [a for a in arrows if abs(a[0] - current_x) < self.SAME_CARD_DX]
+                if same:
+                    self.tap(current_x - 90, self.PRICE_BUTTON_Y, "繼續升級同一項")
+                    upgrades += 1
+                    self.upgradeCount += 1
+                    self.publish_stats()
+                    self.wait_seconds(0.6)
+                    continue
+                self.info("這一項升級到沒錢了, 換下一項")
+                done_xs.append(current_x)
+                current_x = None
+
+            # 由左到右挑下一個還沒升完的項目
+            def pick(arrows):
+                return [a for a in arrows if all(abs(a[0] - x) >= self.SAME_CARD_DX for x in done_xs)]
+
+            candidates = pick(arrows)
+            if not candidates:
+                # 箭頭會整排短暫消失, 再看一次才確定這一頁升完了
+                self.wait_seconds(0.5)
+                image = self.screenshot()
+                candidates = pick(self.find_arrows(image))
+            if candidates:
+                current_x = candidates[0][0]
+                self.tap(current_x - 90, self.PRICE_BUTTON_Y, "升級項目")
+                upgrades += 1
+                self.upgradeCount += 1
+                self.publish_stats()
+                self.wait_seconds(0.6)
+                continue
+
+            # 這一頁沒有可以升級的了, 往右看下一頁; 卡片標題沒變代表已經到最右邊
+            self.swipe_cards(to_right=True)
+            done_xs = []
+            after = self.screenshot()
+            if abs(self.card_titles(after) - self.card_titles(image)).mean() < 3:
+                break
+        else:
+            self.warn(f"這一輪已升級 {self.MAX_UPGRADES} 次, 先停下來")
+        if upgrades:
+            self.record(f"升級 {upgrades} 次")
+        else:
+            self.info("這一輪沒有升級")
+
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            self.tap(*self.UPGRADE_OUTSIDE_POS, f"升級面板外面 (第{attempt}次)")
+            gone, image = self.wait_until_gone("upgradeTitle")
+            if gone:
+                return True
+        self.save_debug_shot(image, "upgrade-panel-not-closed")
+        return False
+
+    def try_fever(self, image) -> bool:
+        """FEVER 100% 時點火焰"""
+        if time.time() < self.feverRetryAt or not self.find(image, "fever"):
+            return False
+        # 點一下不會啟動, 要連點三下
+        for i in range(1, self.FEVER_TAPS + 1):
+            self.tap(*self.FEVER_POS, f"FEVER 火焰 ({i}/{self.FEVER_TAPS})")
+            self.wait_seconds(0.3)
+        # 「100%」字會閃爍, 連續兩張都沒有才算真的啟動
+        self.wait_seconds(1.5)
+        still = any(self.find(self.screenshot(), "fever") for _ in range(2))
+        if not still:
+            self.feverCount += 1
+            self.publish_stats()
+            self.record("啟動 FEVER")
+            return True
+        self.feverRetryAt = time.time() + self.FEVER_COOLDOWN
+        self.warn(f"點了火焰 FEVER 還是 100%, {self.FEVER_COOLDOWN} 秒後再試")
+        self.save_debug_shot(self.screenshot(), "fever-not-started")
+        return False
+
+    def run(self):
+        self.isStart.emit()
+
+        self.sellCount = 0
+        self.upgradeCount = 0
+        self.feverCount = 0
+        self.missionCount = 0
+        self.feverRetryAt = 0.0
+        log.info(f"===== 養成阿蒂娜 開始 檢查間隔={self.interval}秒 =====")
+
+        try:
+            self.info("===== 初始化 =====")
+            self.connect_device()
+
+            # 遊戲畫面只有繁中模板
+            self.templates = {
+                "full": load_template("img", "atinaFull-zh-TW.png"),
+                "sellAll": load_template("img", "atinaSellAll-zh-TW.png"),
+                "storageTitle": load_template("img", "atinaStorageTitle-zh-TW.png"),
+                "upgradeButton": load_template("img", "atinaUpgradeButton-zh-TW.png"),
+                "upgradeTitle": load_template("img", "atinaUpgradeTitle-zh-TW.png"),
+                "fever": load_template("img", "atinaFever100.png"),
+            }
+            if e7_language != "zh-TW":
+                self.warn("養成阿蒂娜目前只有繁體中文的按鈕圖片, 其他語系可能比對不到")
+
+            self.check_resolution()
+            self.publish_stats()
+            self.record(f"開始, 每 {self.interval} 秒檢查一次")
+
+            failed = 0
+            while True:
+                image = self.screenshot()
+                if self.find(image, "full"):
+                    self.info("===== 保管箱已滿 =====")
+                    ok = self.sell_all()
+                    if ok:
+                        self.sellCount += 1
+                        self.publish_stats()
+                        self.record("一鍵販售")
+                        # 販售常常會讓「販售 N 個裝備」任務完成;
+                        # 保管箱滿的時候點火焰會顯示「保管箱空間不足」, 所以販售完馬上檢查一次
+                        image = self.screenshot()
+                        self.try_mission(image)
+                        self.try_fever(image)
+                        ok = self.upgrade_all()
+                    failed = 0 if ok else failed + 1
+                    if failed >= self.MAX_FAILED_ROUNDS:
+                        raise RuntimeError(f"連續 {failed} 輪販售/升級失敗, 請確認遊戲停在養成阿蒂娜主畫面")
+                    if not ok:
+                        # 可能停在某個視窗裡, 點外面回到主畫面再重來
+                        self.tap(*self.OUTSIDE_POS, "畫面空白處")
+                        self.tap(*self.UPGRADE_OUTSIDE_POS, "畫面空白處")
+                else:
+                    self.debug("保管箱還沒滿")
+                    self.try_mission(image) or self.try_fever(image)
+                self.wait_seconds(self.interval)
+
+        except StopRequested:
+            self.record(
+                f"手動停止, 販售 {self.sellCount} 次, 升級 {self.upgradeCount} 次, "
+                f"FEVER {self.feverCount} 次, 任務 {self.missionCount} 次"
+            )
+
+        except Exception as e:
+            self.report_error(e)
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -671,19 +1037,27 @@ class SettingsDialog(QtWidgets.QDialog):
 
 class Ui_Main(object):
     start = False
+    atinaStart = False
 
     def setupUi(self, Main):
         self.Main = Main
         Main.setObjectName("Main")
         Main.setWindowTitle("第七史詩刷商店小工具")
-        Main.resize(340, 520)
+        Main.resize(360, 560)
         font = QtGui.QFont()
         font.setFamilies(UI_FONT_FAMILIES)
         font.setPointSize(12)
         Main.setFont(font)
 
-        layout = QtWidgets.QVBoxLayout(Main)
-        layout.setContentsMargins(16, 16, 16, 16)
+        outer = QtWidgets.QVBoxLayout(Main)
+        outer.setContentsMargins(8, 8, 8, 8)
+        self.tabs = QtWidgets.QTabWidget()
+        outer.addWidget(self.tabs)
+
+        shopPage = QtWidgets.QWidget()
+        self.tabs.addTab(shopPage, "秘密商店")
+        layout = QtWidgets.QVBoxLayout(shopPage)
+        layout.setContentsMargins(8, 12, 8, 8)
         layout.setSpacing(10)
 
         # 天空石輸入
@@ -717,11 +1091,7 @@ class Ui_Main(object):
         self.statsLabel = QtWidgets.QLabel()
         layout.addWidget(self.statsLabel)
 
-        self.logTextBrowser = QtWidgets.QTextBrowser()
-        logFont = QtGui.QFont()
-        logFont.setFamilies(UI_FONT_FAMILIES)
-        logFont.setPointSize(10)
-        self.logTextBrowser.setFont(logFont)
+        self.logTextBrowser = self.makeLogBrowser()
         self.logTextBrowser.setPlainText(
             "使用方式:\n"
             "1. 遊戲進到秘密商店\n"
@@ -739,8 +1109,97 @@ class Ui_Main(object):
         self.worker.emitLog.connect(lambda text: self.logTextBrowser.append(text))
         self.worker.emitStats.connect(self.updateStats)
 
+        self.setupAtinaPage()
+        self.setupHistoryPage()
+        self.worker.emitHistory.connect(self.appendHistory)
+        self.atinaWorker.emitHistory.connect(self.appendHistory)
+
         self.updateHint()
         self.updateStats(0, self.stoneSpin.value(), 0, 0)
+        self.updateAtinaStats(0, 0, 0, 0)
+
+    def makeLogBrowser(self) -> QtWidgets.QTextBrowser:
+        browser = QtWidgets.QTextBrowser()
+        logFont = QtGui.QFont()
+        logFont.setFamilies(UI_FONT_FAMILIES)
+        logFont.setPointSize(10)
+        browser.setFont(logFont)
+        return browser
+
+    def setupAtinaPage(self):
+        page = QtWidgets.QWidget()
+        self.tabs.addTab(page, "養成阿蒂娜")
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(8, 12, 8, 8)
+        layout.setSpacing(10)
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("檢查間隔"))
+        self.intervalSpin = QtWidgets.QSpinBox()
+        self.intervalSpin.setRange(1, 600)
+        self.intervalSpin.setValue(5)
+        self.intervalSpin.setSuffix(" 秒")
+        self.intervalSpin.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        row.addWidget(self.intervalSpin, 1)
+        layout.addLayout(row)
+
+        self.atinaButton = QtWidgets.QPushButton("開始")
+        self.atinaButton.setMinimumHeight(40)
+        self.atinaButton.clicked.connect(self.atinaPressEvent)
+        layout.addWidget(self.atinaButton)
+
+        self.atinaStatsLabel = QtWidgets.QLabel()
+        layout.addWidget(self.atinaStatsLabel)
+
+        self.atinaLog = self.makeLogBrowser()
+        self.atinaLog.setPlainText(
+            "使用方式:\n"
+            "1. 遊戲進到養成阿蒂娜主畫面 (只支援繁體中文)\n"
+            "2. 按開始, 右下角保管箱出現「已滿」時:\n"
+            "   打開保管箱 → 一鍵販售 → 打開升級\n"
+            "   → 有紅箭頭的項目由左到右, 一項升到沒錢再換下一項\n"
+            "3. 任務進度滿了 (例如 10/10) 會點任務卡片領獎勵\n"
+            "4. FEVER 100% 時會自動點火焰\n"
+            "5. 會一直監看, 直到按停止"
+        )
+        layout.addWidget(self.atinaLog, 1)
+
+        self.atinaWorker = AtinaWorker()
+        self.atinaWorker.isStart.connect(self.startAtinaWorker)
+        self.atinaWorker.isFinish.connect(self.stopAtinaWorker)
+        self.atinaWorker.isError.connect(self.stopAtinaWorker)
+        self.atinaWorker.emitLog.connect(lambda text: self.atinaLog.append(text))
+        self.atinaWorker.emitStats.connect(self.updateAtinaStats)
+
+    def setupHistoryPage(self):
+        page = QtWidgets.QWidget()
+        self.tabs.addTab(page, "操作紀錄")
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(8, 12, 8, 8)
+        layout.setSpacing(10)
+
+        hint = QtWidgets.QLabel("販售、升級、購買等動作的紀錄, 重開小工具也會保留")
+        hint.setStyleSheet("color: gray;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.historyLog = self.makeLogBrowser()
+        for line in read_history():
+            self.historyLog.append(line)
+        layout.addWidget(self.historyLog, 1)
+
+        openButton = QtWidgets.QPushButton("開啟紀錄檔")
+        openButton.clicked.connect(self.openHistoryFile)
+        layout.addWidget(openButton)
+
+    def appendHistory(self, line: str):
+        self.historyLog.append(line)
+
+    def openHistoryFile(self):
+        if not os.path.exists(HISTORY_PATH):
+            self.historyLog.append("還沒有任何紀錄")
+            return
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(HISTORY_PATH))
 
     def updateHint(self):
         stones = self.stoneSpin.value()
@@ -753,10 +1212,16 @@ class Ui_Main(object):
     def updateStats(self, used: int, budget: int, covenant: int, mystic: int):
         self.statsLabel.setText(f"天空石 {used}/{budget}　聖約 {covenant}　神秘 {mystic}")
 
+    def updateAtinaStats(self, sells: int, upgrades: int, fevers: int, missions: int):
+        self.atinaStatsLabel.setText(f"販售 {sells}　升級 {upgrades}　FEVER {fevers}　任務 {missions}")
+
+    def anyWorkerBusy(self) -> bool:
+        return self.worker.isRunning() or self.atinaWorker.isRunning()
+
     def startPressEvent(self):
         if not self.start:
-            if self.worker.isRunning():
-                self.logTextBrowser.append("上一輪還在停止中, 請稍候再按")
+            if self.anyWorkerBusy():
+                self.logTextBrowser.append("還有功能在執行或停止中, 請稍候再按")
                 return
             self.worker.setVariable(self.stoneSpin.value())
             self.worker.start()
@@ -765,11 +1230,36 @@ class Ui_Main(object):
             self.logTextBrowser.append("===== 停止 =====")
             self.stopWorker()
 
+    def atinaPressEvent(self):
+        if not self.atinaStart:
+            if self.anyWorkerBusy():
+                self.atinaLog.append("還有功能在執行或停止中, 請稍候再按")
+                return
+            self.atinaWorker.setVariable(self.intervalSpin.value())
+            self.atinaWorker.start()
+        else:
+            self.atinaWorker.requestInterruption()
+            self.atinaLog.append("===== 停止 =====")
+            self.stopAtinaWorker()
+
+    def updateButtons(self):
+        # 兩個功能共用同一台模擬器, 同時只能跑一個
+        busy = self.start or self.atinaStart
+        self.startButton.setText("停止" if self.start else "開始")
+        self.startButton.setDisabled(self.atinaStart)
+        self.stoneSpin.setDisabled(self.start)
+        self.atinaButton.setText("停止" if self.atinaStart else "開始")
+        self.atinaButton.setDisabled(self.start)
+        self.intervalSpin.setDisabled(self.atinaStart)
+        self.settingsButton.setDisabled(busy)
+
     def setRunning(self, running: bool):
         self.start = running
-        self.startButton.setText("停止" if running else "開始")
-        self.stoneSpin.setDisabled(running)
-        self.settingsButton.setDisabled(running)
+        self.updateButtons()
+
+    def setAtinaRunning(self, running: bool):
+        self.atinaStart = running
+        self.updateButtons()
 
     def openSettings(self, first_run: bool):
         dialog = SettingsDialog(self.Main, first_run=first_run)
@@ -779,11 +1269,19 @@ class Ui_Main(object):
             self.logTextBrowser.append("尚未完成設定, 目前使用預設值 (按「設定」可隨時修改)")
 
     def startWorker(self):
-        self.logTextBrowser.clear()
+        # 不清掉上一輪的紀錄, 用分隔線隔開
+        self.logTextBrowser.append(time.strftime("===== %m/%d %H:%M:%S 開始 ====="))
         self.setRunning(True)
 
     def stopWorker(self):
         self.setRunning(False)
+
+    def startAtinaWorker(self):
+        self.atinaLog.append(time.strftime("===== %m/%d %H:%M:%S 開始 ====="))
+        self.setAtinaRunning(True)
+
+    def stopAtinaWorker(self):
+        self.setAtinaRunning(False)
 
 
 if __name__ == "__main__":
