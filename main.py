@@ -591,6 +591,13 @@ class AtinaWorker(BaseWorker):
     # 點了火焰 FEVER 沒反應時, 隔多久再試 (秒)
     FEVER_COOLDOWN = 60
     FEVER_TAPS = 3
+    # 「鐵鋪升等」視窗: 點任意地方就會關閉
+    LEVEL_UP_CLOSE_POS = (960, 900)
+    # 標題文字只會出現在畫面上方中間, 只在這裡找, 避免誤判
+    LEVEL_UP_AREA = ((600, 1320), (100, 320))
+    # 模板是從縮小過的視窗截圖裁的, 不確定實際比例, 所以用多個比例比對
+    LEVEL_UP_SCALES = [1.0 + i * 0.02 for i in range(21)]
+    LEVEL_UP_THRESHOLD = 0.8
     # 兩個箭頭 x 相差小於這個值就當成同一項 (卡片間距約 337)
     SAME_CARD_DX = 60
     PRICE_BUTTON_Y = 942             # 升級面板裡價格按鈕的高度
@@ -628,6 +635,35 @@ class AtinaWorker(BaseWorker):
         pixels = self.count_color(image, self.MISSION_NUMBER, (15, 120, 150), (30, 255, 255))
         self.debug(f"任務數字金色像素={pixels}")
         return pixels >= 300
+
+    def find_level_up(self, image) -> bool:
+        (x0, x1), (y0, y1) = self.LEVEL_UP_AREA
+        gray = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+        best, best_scale, best_box = 0.0, None, None
+        for scale, template in self.levelUpTemplates:
+            h, w = template.shape
+            if h > gray.shape[0] or w > gray.shape[1]:
+                continue
+            _, conf, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED))
+            if conf > best:
+                best, best_scale, best_box = conf, scale, (x0 + x, y0 + y, w, h)
+        found = best >= self.LEVEL_UP_THRESHOLD
+        self.debug(f"比對 [鐵鋪升等] 信心值={best:.3f} 比例={best_scale} -> {'找到' if found else '沒找到'}")
+        if found and not self.levelUpSaved:
+            # 第一次遇到時把標題存下來, 之後可以換成原尺寸的模板
+            x, y, w, h = best_box
+            self.save_debug_shot(image[y:y + h, x:x + w], "level-up-title")
+            self.levelUpSaved = True
+        return found
+
+    def try_level_up(self, image) -> bool:
+        """出現「鐵鋪升等」時點畫面關閉"""
+        if not self.find_level_up(image):
+            return False
+        self.tap(*self.LEVEL_UP_CLOSE_POS, "關閉鐵鋪升等")
+        self.wait_seconds(1)
+        self.record("鐵鋪升等, 已關閉視窗")
+        return True
 
     def try_mission(self, image) -> bool:
         """任務進度滿了 (例如 10/10) 就點卡片領獎勵"""
@@ -826,6 +862,7 @@ class AtinaWorker(BaseWorker):
         self.feverCount = 0
         self.missionCount = 0
         self.feverRetryAt = 0.0
+        self.levelUpSaved = False
         log.info(f"===== 養成阿蒂娜 開始 檢查間隔={self.interval}秒 =====")
 
         try:
@@ -841,6 +878,11 @@ class AtinaWorker(BaseWorker):
                 "upgradeTitle": load_template("img", "atinaUpgradeTitle-zh-TW.png"),
                 "fever": load_template("img", "atinaFever100.png"),
             }
+            levelUp = cv2.cvtColor(load_template("img", "atinaLevelUp-zh-TW.png"), cv2.COLOR_BGR2GRAY)
+            self.levelUpTemplates = [
+                (round(scale, 2), cv2.resize(levelUp, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC))
+                for scale in self.LEVEL_UP_SCALES
+            ]
             if e7_language != "zh-TW":
                 self.warn("養成阿蒂娜目前只有繁體中文的按鈕圖片, 其他語系可能比對不到")
 
@@ -851,6 +893,8 @@ class AtinaWorker(BaseWorker):
             failed = 0
             while True:
                 image = self.screenshot()
+                if self.try_level_up(image):
+                    image = self.screenshot()
                 if self.find(image, "full"):
                     self.info("===== 保管箱已滿 =====")
                     ok = self.sell_all()
@@ -1159,6 +1203,7 @@ class Ui_Main(object):
             "   打開保管箱 → 一鍵販售 → 打開升級\n"
             "   → 有紅箭頭的項目由左到右, 一項升到沒錢再換下一項\n"
             "3. 任務進度滿了 (例如 10/10) 會點任務卡片領獎勵\n"
+            "   出現「鐵鋪升等」會點畫面關閉\n"
             "4. FEVER 100% 時會自動點火焰\n"
             "5. 會一直監看, 直到按停止"
         )
