@@ -577,6 +577,8 @@ class AtinaWorker(BaseWorker):
 
     # 每隔幾秒檢查一次保管箱是否已滿
     interval = 5
+    # FEVER 要靠販售累積, 所以沒滿也每隔幾秒販售一次 (0 = 只在已滿時販售)
+    sellInterval = 60
 
     # 以 1920x1080 為準的固定位置
     STORAGE_POS = (1340, 945)        # 右下角保管箱 (46/46 那一列)
@@ -588,16 +590,13 @@ class AtinaWorker(BaseWorker):
     MISSION_NUMBER = ((1580, 1775), (222, 265))
     # 主畫面「升級」按鈕右上的橘色箭頭: 有錢可以升級時才會出現
     UPGRADE_BADGE = ((100, 180), (590, 680))
-    # 點了火焰 FEVER 沒反應時, 隔多久再試 (秒)
-    FEVER_COOLDOWN = 60
+    # 連點火焰偶爾沒反應 (畫面上看不出原因), 隔一下重點, 最多幾輪
     FEVER_TAPS = 3
+    FEVER_ROUNDS = 3
+    # 幾輪都沒反應時, 隔多久再試 (秒)
+    FEVER_COOLDOWN = 15
     # 「鐵鋪升等」視窗: 點任意地方就會關閉
     LEVEL_UP_CLOSE_POS = (960, 900)
-    # 標題文字只會出現在畫面上方中間, 只在這裡找, 避免誤判
-    LEVEL_UP_AREA = ((600, 1320), (100, 320))
-    # 模板是從縮小過的視窗截圖裁的, 不確定實際比例, 所以用多個比例比對
-    LEVEL_UP_SCALES = [1.0 + i * 0.02 for i in range(21)]
-    LEVEL_UP_THRESHOLD = 0.8
     # 兩個箭頭 x 相差小於這個值就當成同一項 (卡片間距約 337)
     SAME_CARD_DX = 60
     PRICE_BUTTON_Y = 942             # 升級面板裡價格按鈕的高度
@@ -613,8 +612,9 @@ class AtinaWorker(BaseWorker):
     # (販售次數, 升級次數, FEVER 次數, 領取任務次數)
     emitStats = QtCore.pyqtSignal(int, int, int, int)
 
-    def setVariable(self, interval: int):
+    def setVariable(self, interval: int, sellInterval: int):
         self.interval = interval
+        self.sellInterval = sellInterval
 
     def publish_stats(self):
         self.emitStats.emit(self.sellCount, self.upgradeCount, self.feverCount, self.missionCount)
@@ -636,29 +636,9 @@ class AtinaWorker(BaseWorker):
         self.debug(f"任務數字金色像素={pixels}")
         return pixels >= 300
 
-    def find_level_up(self, image) -> bool:
-        (x0, x1), (y0, y1) = self.LEVEL_UP_AREA
-        gray = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-        best, best_scale, best_box = 0.0, None, None
-        for scale, template in self.levelUpTemplates:
-            h, w = template.shape
-            if h > gray.shape[0] or w > gray.shape[1]:
-                continue
-            _, conf, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED))
-            if conf > best:
-                best, best_scale, best_box = conf, scale, (x0 + x, y0 + y, w, h)
-        found = best >= self.LEVEL_UP_THRESHOLD
-        self.debug(f"比對 [鐵鋪升等] 信心值={best:.3f} 比例={best_scale} -> {'找到' if found else '沒找到'}")
-        if found and not self.levelUpSaved:
-            # 第一次遇到時把標題存下來, 之後可以換成原尺寸的模板
-            x, y, w, h = best_box
-            self.save_debug_shot(image[y:y + h, x:x + w], "level-up-title")
-            self.levelUpSaved = True
-        return found
-
     def try_level_up(self, image) -> bool:
         """出現「鐵鋪升等」時點畫面關閉"""
-        if not self.find_level_up(image):
+        if not self.find(image, "levelUp", 0.85):
             return False
         self.tap(*self.LEVEL_UP_CLOSE_POS, "關閉鐵鋪升等")
         self.wait_seconds(1)
@@ -834,23 +814,23 @@ class AtinaWorker(BaseWorker):
         return False
 
     def try_fever(self, image) -> bool:
-        """FEVER 100% 時點火焰"""
+        """FEVER 100% 時連點火焰"""
         if time.time() < self.feverRetryAt or not self.find(image, "fever"):
             return False
-        # 點一下不會啟動, 要連點三下
-        for i in range(1, self.FEVER_TAPS + 1):
-            self.tap(*self.FEVER_POS, f"FEVER 火焰 ({i}/{self.FEVER_TAPS})")
-            self.wait_seconds(0.3)
-        # 「100%」字會閃爍, 連續兩張都沒有才算真的啟動
-        self.wait_seconds(1.5)
-        still = any(self.find(self.screenshot(), "fever") for _ in range(2))
-        if not still:
-            self.feverCount += 1
-            self.publish_stats()
-            self.record("啟動 FEVER")
-            return True
+        for round_ in range(1, self.FEVER_ROUNDS + 1):
+            for i in range(1, self.FEVER_TAPS + 1):
+                self.tap(*self.FEVER_POS, f"FEVER 火焰 第{round_}輪 ({i}/{self.FEVER_TAPS})")
+                self.wait_seconds(0.3)
+            # 「100%」字會閃爍, 連續兩張都沒有才算真的啟動
+            self.wait_seconds(1.5)
+            if not any(self.find(self.screenshot(), "fever") for _ in range(2)):
+                self.feverCount += 1
+                self.publish_stats()
+                self.record("啟動 FEVER" if round_ == 1 else f"啟動 FEVER (第{round_}輪才成功)")
+                return True
+            self.debug(f"第{round_}輪點完 FEVER 還是 100%")
         self.feverRetryAt = time.time() + self.FEVER_COOLDOWN
-        self.warn(f"點了火焰 FEVER 還是 100%, {self.FEVER_COOLDOWN} 秒後再試")
+        self.warn(f"連點 {self.FEVER_ROUNDS} 輪 FEVER 還是 100%, {self.FEVER_COOLDOWN} 秒後再試")
         self.save_debug_shot(self.screenshot(), "fever-not-started")
         return False
 
@@ -862,8 +842,8 @@ class AtinaWorker(BaseWorker):
         self.feverCount = 0
         self.missionCount = 0
         self.feverRetryAt = 0.0
-        self.levelUpSaved = False
-        log.info(f"===== 養成阿蒂娜 開始 檢查間隔={self.interval}秒 =====")
+        self.lastSellAt = 0.0
+        log.info(f"===== 養成阿蒂娜 開始 檢查間隔={self.interval}秒 定時販售={self.sellInterval}秒 =====")
 
         try:
             self.info("===== 初始化 =====")
@@ -877,31 +857,34 @@ class AtinaWorker(BaseWorker):
                 "upgradeButton": load_template("img", "atinaUpgradeButton-zh-TW.png"),
                 "upgradeTitle": load_template("img", "atinaUpgradeTitle-zh-TW.png"),
                 "fever": load_template("img", "atinaFever100.png"),
+                "levelUp": load_template("img", "atinaLevelUp-zh-TW.png"),
             }
-            levelUp = cv2.cvtColor(load_template("img", "atinaLevelUp-zh-TW.png"), cv2.COLOR_BGR2GRAY)
-            self.levelUpTemplates = [
-                (round(scale, 2), cv2.resize(levelUp, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC))
-                for scale in self.LEVEL_UP_SCALES
-            ]
             if e7_language != "zh-TW":
                 self.warn("養成阿蒂娜目前只有繁體中文的按鈕圖片, 其他語系可能比對不到")
 
             self.check_resolution()
             self.publish_stats()
-            self.record(f"開始, 每 {self.interval} 秒檢查一次")
+            self.record(
+                f"開始, 每 {self.interval} 秒檢查一次, "
+                + (f"每 {self.sellInterval} 秒定時販售" if self.sellInterval else "只在已滿時販售")
+            )
 
             failed = 0
             while True:
                 image = self.screenshot()
                 if self.try_level_up(image):
                     image = self.screenshot()
-                if self.find(image, "full"):
-                    self.info("===== 保管箱已滿 =====")
+                full = self.find(image, "full")
+                timed = bool(self.sellInterval) and time.time() - self.lastSellAt >= self.sellInterval
+                if full or timed:
+                    reason = "已滿" if full else "定時"
+                    self.info(f"===== 販售 ({reason}) =====")
+                    self.lastSellAt = time.time()
                     ok = self.sell_all()
                     if ok:
                         self.sellCount += 1
                         self.publish_stats()
-                        self.record("一鍵販售")
+                        self.record(f"一鍵販售 ({reason})")
                         # 販售常常會讓「販售 N 個裝備」任務完成;
                         # 保管箱滿的時候點火焰會顯示「保管箱空間不足」, 所以販售完馬上檢查一次
                         image = self.screenshot()
@@ -916,7 +899,7 @@ class AtinaWorker(BaseWorker):
                         self.tap(*self.OUTSIDE_POS, "畫面空白處")
                         self.tap(*self.UPGRADE_OUTSIDE_POS, "畫面空白處")
                 else:
-                    self.debug("保管箱還沒滿")
+                    self.debug("保管箱還沒滿, 也還沒到定時販售")
                     self.try_mission(image) or self.try_fever(image)
                 self.wait_seconds(self.interval)
 
@@ -1187,6 +1170,19 @@ class Ui_Main(object):
         row.addWidget(self.intervalSpin, 1)
         layout.addLayout(row)
 
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("定時販售"))
+        self.sellIntervalSpin = QtWidgets.QSpinBox()
+        self.sellIntervalSpin.setRange(0, 3600)
+        self.sellIntervalSpin.setSingleStep(10)
+        self.sellIntervalSpin.setValue(AtinaWorker.sellInterval)
+        self.sellIntervalSpin.setSuffix(" 秒")
+        self.sellIntervalSpin.setSpecialValueText("關閉 (只在已滿時販售)")
+        self.sellIntervalSpin.setToolTip("FEVER 要靠販售累積, 沒滿也每隔這麼久販售一次")
+        self.sellIntervalSpin.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        row.addWidget(self.sellIntervalSpin, 1)
+        layout.addLayout(row)
+
         self.atinaButton = QtWidgets.QPushButton("開始")
         self.atinaButton.setMinimumHeight(40)
         self.atinaButton.clicked.connect(self.atinaPressEvent)
@@ -1199,7 +1195,7 @@ class Ui_Main(object):
         self.atinaLog.setPlainText(
             "使用方式:\n"
             "1. 遊戲進到養成阿蒂娜主畫面 (只支援繁體中文)\n"
-            "2. 按開始, 右下角保管箱出現「已滿」時:\n"
+            "2. 按開始, 右下角保管箱出現「已滿」或到了定時販售時間:\n"
             "   打開保管箱 → 一鍵販售 → 打開升級\n"
             "   → 有紅箭頭的項目由左到右, 一項升到沒錢再換下一項\n"
             "3. 任務進度滿了 (例如 10/10) 會點任務卡片領獎勵\n"
@@ -1280,7 +1276,7 @@ class Ui_Main(object):
             if self.anyWorkerBusy():
                 self.atinaLog.append("還有功能在執行或停止中, 請稍候再按")
                 return
-            self.atinaWorker.setVariable(self.intervalSpin.value())
+            self.atinaWorker.setVariable(self.intervalSpin.value(), self.sellIntervalSpin.value())
             self.atinaWorker.start()
         else:
             self.atinaWorker.requestInterruption()
@@ -1296,6 +1292,7 @@ class Ui_Main(object):
         self.atinaButton.setText("停止" if self.atinaStart else "開始")
         self.atinaButton.setDisabled(self.start)
         self.intervalSpin.setDisabled(self.atinaStart)
+        self.sellIntervalSpin.setDisabled(self.atinaStart)
         self.settingsButton.setDisabled(busy)
 
     def setRunning(self, running: bool):
